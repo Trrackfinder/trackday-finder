@@ -250,6 +250,7 @@ def detect_trackdays_circuit(block_text):
 
 
 
+
 def get_trackdays_events():
     url = "https://www.trackdays.be/nl/"
     events = []
@@ -260,11 +261,14 @@ def get_trackdays_events():
             url, headers=HEADERS, timeout=20
         )
         response.raise_for_status()
+        response.encoding = "utf-8"
+
         soup = BeautifulSoup(response.text, "html.parser")
 
-        print("TRACKDAYS URL:", response.url)
-        print("TRACKDAYS HTTP:", response.status_code)
-        print("TRACKDAYS DEBUG:", repr(list(soup.stripped_strings)[:350]))
+        lines = [
+            clean_bad_encoding(line.strip())
+            for line in soup.stripped_strings
+        ]
 
         aliases = {
             **CIRCUIT_ALIASES,
@@ -274,106 +278,117 @@ def get_trackdays_events():
             "carole": "Carole",
         }
 
+        weekdays = {
+            "maandag", "dinsdag", "woensdag",
+            "donderdag", "vrijdag", "zaterdag",
+            "zondag"
+        }
+
         current_year = None
+        current_month = None
         current_circuit = None
-        pending = None
 
-        months_pattern = "|".join(
-            sorted(MONTHS.keys(), key=len, reverse=True)
-        )
+        for i, line in enumerate(lines):
+            lower = line.lower().strip()
 
-        for line in soup.stripped_strings:
-            line = clean_bad_encoding(line)
-            lower = line.lower()
-
-            year_match = re.search(
-                rf"\b(?:{months_pattern})\s+(20\d{{2}})\b",
+            # Kalendermaand en jaartal herkennen
+            header = re.fullmatch(
+                r"([a-z]+)\.?\s+(20\d{2})",
                 lower
             )
 
-            if year_match:
-                current_year = int(year_match.group(1))
+            if header and header.group(1) in MONTHS:
+                current_year = int(header.group(2))
+                current_month = int(MONTHS[header.group(1)])
                 current_circuit = None
-                pending = None
                 continue
 
             if current_year is None:
                 continue
 
-            if lower.startswith("combo"):
-                pending = None
-                continue
-
-            for alias, circuit_name in aliases.items():
-                if alias in lower:
-                    current_circuit = circuit_name
+            # Circuit herkennen
+            for alias in sorted(
+                aliases, key=len, reverse=True
+            ):
+                if lower in (alias, "track " + alias):
+                    current_circuit = aliases[alias]
                     break
 
-            date_match = re.match(
-                rf"^(\d{{1,2}})\s+({months_pattern})"
-                rf"\.?\s*(?:maandag|dinsdag|woensdag|"
-                rf"donderdag|vrijdag|zaterdag|zondag)?$",
-                lower
-            )
-
-            if date_match and current_circuit:
-                day, month_name = date_match.groups()
-
-                try:
-                    event_date = date(
-                        current_year,
-                        int(MONTHS[month_name]),
-                        int(day)
-                    )
-                except ValueError:
-                    pending = None
-                    continue
-
-                date_text = event_date.strftime("%d/%m/%Y")
-                key = (date_text, current_circuit)
-
-                if key in seen:
-                    pending = None
-                    continue
-
-                seen.add(key)
-
-                pending = {
-                    "date": date_text,
-                    "date_obj": event_date,
-                    "circuit": current_circuit,
-                    "organisatie": "Trackdays.be",
-                    "price": "Zie organisatie",
-                    "url": url,
-                    "raw": line,
-                    "status": "published",
-                }
-
-                events.append(pending)
+            if not current_circuit:
                 continue
 
-            if pending is not None:
-                if "€" in line:
-                    pending["price"] = line
+            # Dag, maand en weekdag zijn losse elementen
+            if not re.fullmatch(r"\d{1,2}", lower):
+                continue
 
-                if lower in [
-                    "opent binnenkort",
-                    "verwacht",
-                    "boeken",
-                    "volzet",
-                    "bijna volzet",
-                    "voldoende plaatsen",
-                ]:
-                    pending["raw"] += " | " + line
+            if i + 2 >= len(lines):
+                continue
+
+            month_name = (
+                lines[i + 1].lower().strip().rstrip(".")
+            )
+
+            weekday = lines[i + 2].lower().strip()
+
+            if month_name not in MONTHS:
+                continue
+
+            if weekday not in weekdays:
+                continue
+
+            event_year = current_year
+            event_month = int(MONTHS[month_name])
+
+            if current_month == 12 and event_month == 1:
+                event_year += 1
+
+            try:
+                event_date = date(
+                    event_year,
+                    event_month,
+                    int(lower)
+                )
+            except ValueError:
+                continue
+
+            date_text = event_date.strftime("%d/%m/%Y")
+            key = (date_text, current_circuit)
+
+            if key in seen:
+                continue
+
+            seen.add(key)
+
+            events.append({
+                "date": date_text,
+                "date_obj": event_date,
+                "circuit": current_circuit,
+                "organisatie": "Trackdays.be",
+                "price": "Zie organisatie",
+                "url": url,
+                "raw": (
+                    f"{weekday} {line} {month_name} "
+                    f"{event_year} - {current_circuit}"
+                ),
+                "status": "published",
+            })
 
         print(
             f"Trackdays.be: {len(events)} events gevonden"
         )
 
+        for event in events:
+            print(
+                "TRACKDAYS EVENT:",
+                event["date"],
+                event["circuit"]
+            )
+
     except Exception as e:
         print("Trackdays.be fout:", e)
 
     return events
+
 
 
 
