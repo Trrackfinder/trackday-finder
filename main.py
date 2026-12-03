@@ -262,6 +262,10 @@ def get_trackdays_events():
         response.raise_for_status()
         soup = BeautifulSoup(response.text, "html.parser")
 
+        print("TRACKDAYS URL:", response.url)
+        print("TRACKDAYS HTTP:", response.status_code)
+        print("TRACKDAYS DEBUG:", repr(list(soup.stripped_strings)[:350]))
+
         aliases = {
             **CIRCUIT_ALIASES,
             "mirecourt": "Mirecourt",
