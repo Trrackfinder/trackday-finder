@@ -493,63 +493,75 @@ def get_circuitdagen_events():
 
 
 def get_trackzone_events():
-    url = "https://trackzone.nl/"
+    url = "https://trackzone.nl/nl/kalender"
     events = []
     seen = set()
+    card_header = re.compile(r"(20\d{2})\s*·\s*(.+)")
+    day_label = re.compile(
+        r"(?:ma|di|wo|do|vr|za|zo)\s+(\d{1,2})\s+([a-z]+)\.?",
+        re.IGNORECASE,
+    )
 
     try:
         response = requests.get(url, headers=HEADERS, timeout=10)
         response.raise_for_status()
-        soup = BeautifulSoup(response.text, "html.parser")
+        soup = BeautifulSoup(response.content, "html.parser", from_encoding="utf-8")
 
-        lines = [
-            clean_bad_encoding(line.strip())
-            for line in soup.get_text("\n").splitlines()
-            if line.strip()
-        ]
-
-        for i, line in enumerate(lines):
-            date_text = find_text_date(line)
-
-            if not date_text:
+        for card in soup.select('a[href^="/nl/trackdays/"]'):
+            paragraphs = [
+                p.get_text(" ", strip=True) for p in card.find_all("p")
+            ]
+            if len(paragraphs) < 2:
+                continue
+            header = card_header.fullmatch(paragraphs[1])
+            if not header:
                 continue
 
-            block_lines = lines[i:i + 8]
-            block_text = " ".join(block_lines)
+            year = int(header.group(1))
+            circuit_name = re.sub(
+                r"^Circuit\s+", "", header.group(2).strip(), flags=re.IGNORECASE
+            )
+            circuit = CIRCUIT_ALIASES.get(circuit_name.casefold(), circuit_name)
+            booking_url = urljoin(url, card["href"])
+            combined_ticket = "Ticket geldig voor alle dagen" in paragraphs
+            previous_month = None
 
-            circuit = None
+            for span in card.find_all("span"):
+                match = day_label.fullmatch(span.get_text(" ", strip=True))
+                if not match:
+                    continue
+                month_name = match.group(2).lower()
+                if month_name not in MONTHS:
+                    continue
 
-            for b in block_lines:
-                lower = b.lower()
+                month = int(MONTHS[month_name])
+                if previous_month == 12 and month == 1:
+                    year += 1
+                previous_month = month
 
-                for alias in CIRCUIT_ALIASES:
-                    if alias in lower:
-                        circuit = clean_circuit_name(alias)
-                        break
+                try:
+                    event_date = date(year, month, int(match.group(1)))
+                except ValueError:
+                    continue
 
-                if circuit:
-                    break
+                key = (event_date, circuit, booking_url)
+                if key in seen:
+                    continue
+                seen.add(key)
+                raw = f"{paragraphs[0]} {year} – {circuit}"
+                if combined_ticket:
+                    raw += " · Ticket geldig voor alle dagen"
 
-            if not circuit:
-                continue
-
-            key = f"{date_text}-{circuit}-Trackzone.nl"
-
-            if key in seen:
-                continue
-
-            seen.add(key)
-
-            events.append({
-                "date": date_text,
-                "date_obj": parse_date(date_text),
-                "circuit": circuit,
-                "organisatie": "Trackzone.nl",
-                "price": "Zie organisatie",
-                "url": url,
-                "raw": block_text,
-                "status": "published",
-            })
+                events.append({
+                    "date": event_date.strftime("%d/%m/%Y"),
+                    "date_obj": event_date,
+                    "circuit": circuit,
+                    "organisatie": "Trackzone.nl",
+                    "price": "Zie organisatie",
+                    "url": booking_url,
+                    "raw": raw,
+                    "status": "published",
+                })
 
     except Exception as e:
         print("Trackzone.nl fout:", e)
