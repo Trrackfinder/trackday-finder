@@ -1,7 +1,9 @@
 import os
-from fastapi import FastAPI, Query
+import secrets
+from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from fastapi.responses import HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
 import requests
 from bs4 import BeautifulSoup
 import re
@@ -32,7 +34,8 @@ HEADERS = {
 CACHE_SECONDS = 900
 _cache = {"time": 0, "events": []}
 DB_PATH = "trackdays.db"
-ADMIN_KEY = "TrackdayOnMoriwaki250"
+ADMIN_KEY = os.getenv("ADMIN_KEY")
+admin_security = HTTPBasic(auto_error=False)
 SCRAPE_INTERVAL_SECONDS = 3600
 
 MONTHS = {
@@ -82,7 +85,7 @@ def clean_bad_encoding(text):
     return (
         text.replace("Â", "")
         .replace("â‚¬", "€")
-        .replace("â�¬", "€")
+        .replace("â ¬", "€")
         .replace("□", "")
         .replace("¬", "")
         .replace("\xa0", " ")
@@ -1150,19 +1153,37 @@ def ics_single_event(
 
     return Response(content="Event niet gevonden", status_code=404)
 
-@app.get("/admin", response_class=HTMLResponse)
-def admin(
-    key: str = Query(default="")
+def require_admin(
+    credentials: HTTPBasicCredentials | None = Depends(admin_security),
 ):
-
-    if key != ADMIN_KEY:
-        return HTMLResponse(
-            content="""
-            <h1>403 Forbidden</h1>
-            <p>Ongeldige admin key.</p>
-            """,
-            status_code=403,
+    if not ADMIN_KEY or not ADMIN_KEY.strip():
+        raise HTTPException(
+            status_code=503,
+            detail="Beheer is niet geconfigureerd.",
+            headers={"Cache-Control": "no-store"},
         )
+
+    username_ok = credentials is not None and secrets.compare_digest(
+        credentials.username.encode("utf-8"), b"admin"
+    )
+    password_ok = credentials is not None and secrets.compare_digest(
+        credentials.password.encode("utf-8"), ADMIN_KEY.encode("utf-8")
+    )
+    if not (username_ok and password_ok):
+        raise HTTPException(
+            status_code=401,
+            detail="Log in om beheer te openen.",
+            headers={
+                "WWW-Authenticate": 'Basic realm="Trackday Finder"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+
+@app.get(
+    "/admin", response_class=HTMLResponse, dependencies=[Depends(require_admin)]
+)
+def admin():
     status = get_db_status()
     counts = get_event_counts_by_org()
     events = load_events_from_db()
@@ -1194,38 +1215,18 @@ def admin(
 <title>Admin - Trackday Finder</title>
 
 <style>
-<style>
-body {
+body {{
     margin: 0;
     font-family: Arial, sans-serif;
     background: #111827;
     color: white;
-}
+}}
 
-.container {
+.container {{
     max-width: 900px;
     margin: auto;
     padding: 24px;
-}
-</style>
-
-<button id="installBtn"
-    style="
-        position: fixed;
-        bottom: 20px;
-        right: 20px;
-        background: #2563eb;
-        color: white;
-        border: none;
-        padding: 14px 18px;
-        border-radius: 12px;
-        font-size: 16px;
-        font-weight: bold;
-        cursor: pointer;
-        z-index: 9999;
-    ">
-    📲 Install App
-</button>
+}}
 
 .card {{
     background: white;
@@ -1297,7 +1298,8 @@ td, th {{
         <p><b>Laatste fout:</b> <span class="{ "ok" if last_error == "Geen fout" else "error" }">{html.escape(str(last_error))}</span></p>
 
         <p>
-            <a class="button" href="/admin/refresh?key={ADMIN_KEY}">Force refresh</a>
+            <button type="button" class="button" id="admin-refresh">Ververs evenementen</button>
+            <span id="admin-refresh-status" role="status"></span>
             <a class="button" href="/api/events">Bekijk API</a>
         </p>
     </div>
@@ -1321,22 +1323,52 @@ td, th {{
     </div>
 
 </div>
+<script>
+const refreshButton = document.getElementById("admin-refresh");
+const refreshStatus = document.getElementById("admin-refresh-status");
+
+refreshButton.addEventListener("click", async () => {{
+    refreshButton.disabled = true;
+    refreshStatus.textContent = "Evenementen worden opgehaald…";
+    try {{
+        const response = await fetch("/admin/refresh", {{
+            method: "POST",
+            credentials: "same-origin",
+            headers: {{ "X-Trackday-Admin-Action": "refresh" }}
+        }});
+        if (!response.ok) throw new Error("Verversen mislukt.");
+        const data = await response.json();
+        if (data.status !== "ok") throw new Error("Verversen mislukt.");
+        window.location.reload();
+    }} catch (error) {{
+        refreshStatus.textContent = "Verversen mislukt. Controleer het beheerlog.";
+        refreshButton.disabled = false;
+    }}
+}});
+</script>
 </body>
 </html>
 """
 
-    return html_page
+    return HTMLResponse(
+        html_page,
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+    )
 
 
-@app.get("/admin/refresh")
+@app.post("/admin/refresh", dependencies=[Depends(require_admin)])
 def admin_refresh(
-    key: str = Query(default="")
+    response: Response,
+    admin_action: str | None = Header(default=None, alias="X-Trackday-Admin-Action"),
 ):
-
-    if key != ADMIN_KEY:
-        return {
-            "status": "forbidden"
-        }
+    # A cross-origin form cannot supply this header; no CORS is enabled.
+    response.headers["Cache-Control"] = "no-store"
+    if admin_action != "refresh":
+        raise HTTPException(
+            status_code=403,
+            detail="Ongeldige verversaanvraag.",
+            headers={"Cache-Control": "no-store"},
+        )
     try:
         events = scrape_events()
         save_events_to_db(events)
